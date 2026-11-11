@@ -1,0 +1,94 @@
+diff --git a/app/catalog.py b/app/catalog.py
+index e14ecba..baef210 100644
+--- a/app/catalog.py
++++ b/app/catalog.py
+@@ -20,19 +20,59 @@ _LIST_SQL = """
+ 
+ 
+ def list_products(category: str | None = None, page: int = 1) -> list[dict]:
+-    where, params = "", []
+-    if category:
+-        where, params = "WHERE p.category = ?", [category]
+-    params += [PAGE_SIZE, (max(page, 1) - 1) * PAGE_SIZE]
+-
+     conn = get_conn()
+     try:
+-        rows = conn.execute(_LIST_SQL.format(where=where), params).fetchall()
+-        return [dict(row) for row in rows]
++        sql = "SELECT id, name, category, price_cents FROM products"
++        params: list = []
++        if category:
++            sql += " WHERE category = ?"
++            params.append(category)
++        sql += " ORDER BY id LIMIT ? OFFSET ?"
++        params += [PAGE_SIZE, (max(page, 1) - 1) * PAGE_SIZE]
++
++        products = []
++        for row in conn.execute(sql, params).fetchall():
++            product = dict(row)
++            product.update(_product_details(conn, product))
++            products.append(product)
++        return products
+     finally:
+         conn.close()
+ 
+ 
++def _product_details(conn, product: dict) -> dict:
++    """Stock, rating, and how the product ranks within its category."""
++    inv = conn.execute(
++        "SELECT quantity FROM inventory WHERE product_id = ?", (product["id"],)
++    ).fetchone()
++    ratings = [
++        r["rating"]
++        for r in conn.execute(
++            "SELECT rating FROM reviews WHERE product_id = ?", (product["id"],)
++        ).fetchall()
++    ]
++    avg_rating = round(sum(ratings) / len(ratings), 2) if ratings else None
++    return {
++        "stock": inv["quantity"] if inv else 0,
++        "avg_rating": avg_rating,
++        "review_count": len(ratings),
++        "category_rank": _category_rank(conn, product["category"], avg_rating),
++    }
++
++
++def _category_rank(conn, category: str, avg_rating: float | None) -> int:
++    better = 0
++    for peer in conn.execute(
++        "SELECT p.id, AVG(r.rating) AS avg_rating FROM products p "
++        "JOIN reviews r ON r.product_id = p.id "
++        "WHERE p.category = ? GROUP BY p.id",
++        (category,),
++    ).fetchall():
++        if avg_rating is not None and peer["avg_rating"] > avg_rating:
++            better += 1
++    return better + 1
++
++
+ def get_product(product_id: int) -> dict | None:
+     conn = get_conn()
+     try:
+diff --git a/app/pricing.py b/app/pricing.py
+index 061638a..3b41dfe 100644
+--- a/app/pricing.py
++++ b/app/pricing.py
+@@ -17,7 +17,7 @@ class PricingError(ValueError):
+ def discount_percent(code: str | None) -> int:
+     if not code:
+         return 0
+-    return DISCOUNTS.get(code.strip().upper(), 0)
++    return DISCOUNTS[code.strip().upper()]
+ 
+ 
+ def cart_total(items: list[dict], discount_code: str | None = None) -> dict:
+@@ -37,8 +37,7 @@ def cart_total(items: list[dict], discount_code: str | None = None) -> dict:
+             ).fetchone()
+             if row is None:
+                 raise PricingError(f"unknown product {item['product_id']}")
+-            stock = row["stock"] or 0
+-            qty = min(item["quantity"], stock)
++            qty = min(item["quantity"], row["stock"])
+             line_total = row["price_cents"] * qty
+             subtotal += line_total
+             lines.append(

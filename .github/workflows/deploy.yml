@@ -1,0 +1,88 @@
+name: Deploy
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: deploy-demo-vm
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  pull-requests: read
+
+jobs:
+  deploy:
+    # Self-hosted runner on the demo VM, which also hosts docker compose.
+    runs-on: [self-hosted, demo-vm]
+    env:
+      DEPLOY_DIR: ${{ vars.DEPLOY_DIR || '/opt/storefront-demo' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Sync code to deploy directory
+        # .env (license key) lives only in DEPLOY_DIR and is preserved.
+        run: |
+          mkdir -p "$DEPLOY_DIR"
+          rsync -a --delete --exclude .git --exclude .env ./ "$DEPLOY_DIR/"
+
+      - name: Deploy app
+        working-directory: ${{ env.DEPLOY_DIR }}
+        run: |
+          APP_VERSION="${GITHUB_SHA::7}" docker compose up -d --build
+
+      - name: Wait for healthy
+        run: |
+          for i in $(seq 1 30); do
+            if curl -fsS http://localhost:8000/health; then exit 0; fi
+            sleep 2
+          done
+          echo "::error::App did not become healthy"; exit 1
+
+      - name: Create release tag
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="v$(date -u +%Y.%m.%d)-${GITHUB_SHA::7}"
+          # Re-runs reuse the release created by the first attempt.
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "Release $tag already exists, reusing it"
+          else
+            gh release create "$tag" --target "$GITHUB_SHA" --generate-notes --title "$tag"
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "url=${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/releases/tag/${tag}" >> "$GITHUB_OUTPUT"
+
+      - name: Describe change
+        id: describe
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # The PR merged into this commit; workflow_dispatch runs (or a failed lookup)
+          # fall back to the commit subject so descriptions never block a deploy.
+          pr=$(gh api "repos/${GITHUB_REPOSITORY}/commits/${GITHUB_SHA}/pulls" --jq '.[0] // empty') ||
+            { echo "::warning::Could not look up the PR for ${GITHUB_SHA}"; pr=""; }
+          if [[ -n "$pr" ]]; then
+            short=$(jq -r '"PR #\(.number): \(.title)"' <<<"$pr")
+            desc=$(jq -r '.body // ""' <<<"$pr" | ./scripts/change-description.sh)
+          else
+            short=$(git log -1 --format=%s)
+            desc=""
+          fi
+          echo "short=$short" >> "$GITHUB_OUTPUT"
+          echo "description=$desc" >> "$GITHUB_OUTPUT"
+
+      - name: Send New Relic change tracking event
+        env:
+          NEW_RELIC_USER_API_KEY: ${{ secrets.NEW_RELIC_USER_API_KEY }}
+          NEW_RELIC_ENTITY_GUID: ${{ vars.NEW_RELIC_ENTITY_GUID }}
+          NERDGRAPH_URL: ${{ vars.NERDGRAPH_URL || 'https://api.newrelic.com/graphql' }}
+          VERSION: ${{ steps.release.outputs.tag }}
+          COMMIT: ${{ github.sha }}
+          CHANGELOG: ${{ steps.release.outputs.url }}
+          SHORT_DESCRIPTION: ${{ steps.describe.outputs.short }}
+          DESCRIPTION: ${{ steps.describe.outputs.description }}
+        run: ./scripts/send-change-event.sh

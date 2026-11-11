@@ -1,0 +1,29 @@
+services:
+  app:
+    build:
+      context: ./app
+      args:
+        APP_VERSION: ${APP_VERSION:-dev}
+    environment:
+      NEW_RELIC_LICENSE_KEY: ${NEW_RELIC_LICENSE_KEY:?set NEW_RELIC_LICENSE_KEY in .env}
+      NEW_RELIC_APP_NAME: ${NEW_RELIC_APP_NAME:-storefront-demo}
+      NEW_RELIC_HOST: ${NEW_RELIC_HOST:-}
+    ports:
+      - "8000:8000"
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
+  loadgen:
+    build: ./loadgen
+    environment:
+      LOADGEN_USERS: ${LOADGEN_USERS:-10}
+      LOADGEN_SPAWN_RATE: ${LOADGEN_SPAWN_RATE:-2}
+      TARGET_HOST: http://app:8000
+    depends_on:
+      app:
+        condition: service_healthy
+    restart: unless-stopped
