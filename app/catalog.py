@@ -1,6 +1,8 @@
 """Product catalog queries."""
 
 import time
+from collections import Counter, deque
+from threading import Lock
 
 from db import get_conn
 
@@ -9,8 +11,11 @@ TRENDING_WINDOW_S = 24 * 3600
 TRENDING_LIMIT = 10
 IMPRESSIONS_PER_LISTING = 20
 
-# (product_id, category, timestamp) for every product view and listing impression.
-_views: list[tuple[int, str, float]] = []
+# Counts are grouped by monotonic second, so the 24-hour boundary has
+# at most one second of extra history.
+_view_buckets: deque[tuple[int, Counter[tuple[int, str]]]] = deque()
+_view_counts: Counter[tuple[int, str]] = Counter()
+_views_lock = Lock()
 
 _LIST_SQL = """
     SELECT p.id, p.name, p.category, p.price_cents,
@@ -28,16 +33,29 @@ _LIST_SQL = """
 
 
 def _record_view(product_id: int, category: str) -> None:
-    _views.append((product_id, category, time.time()))
+    with _views_lock:
+        second = int(time.monotonic())
+        if not _view_buckets or _view_buckets[-1][0] != second:
+            _view_buckets.append((second, Counter()))
+        key = (product_id, category)
+        _view_buckets[-1][1][key] += 1
+        _view_counts[key] += 1
 
 
 def _trending_ids(category: str | None) -> set[int]:
     """Most viewed products in the last 24h, optionally within one category."""
-    cutoff = time.time() - TRENDING_WINDOW_S
-    counts: dict[int, int] = {}
-    for product_id, cat, ts in _views:
-        if ts >= cutoff and (category is None or cat == category):
-            counts[product_id] = counts.get(product_id, 0) + 1
+    with _views_lock:
+        cutoff = int(time.monotonic()) - TRENDING_WINDOW_S
+        while _view_buckets and _view_buckets[0][0] < cutoff:
+            _, expired = _view_buckets.popleft()
+            _view_counts.subtract(expired)
+            for key in expired:
+                if not _view_counts[key]:
+                    del _view_counts[key]
+        counts: dict[int, int] = {}
+        for (product_id, cat), count in _view_counts.items():
+            if category is None or cat == category:
+                counts[product_id] = counts.get(product_id, 0) + count
     ranked = sorted(counts, key=counts.__getitem__, reverse=True)
     return set(ranked[:TRENDING_LIMIT])
 
